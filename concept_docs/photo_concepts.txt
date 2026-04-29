@@ -1,0 +1,96 @@
+a detailed view with natural illumination transitions
+a detailed view with localized shadow variation
+a detailed view with specular highlight response
+a detailed view with realistic light falloff
+a detailed view with depth-consistent shading
+a detailed view with view-dependent reflections
+an image characterized by natural illumination transitions
+an image characterized by localized shadow variation
+an image characterized by specular highlight response
+an image characterized by realistic light falloff
+an image characterized by depth-consistent shading
+an image characterized by view-dependent reflections
+a natural scene with natural illumination transitions
+a natural scene with localized shadow variation
+a natural scene with specular highlight response
+a natural scene with realistic light falloff
+a natural scene with depth-consistent shading
+a natural scene with view-dependent reflections
+a close-up view with natural illumination transitions
+a close-up view with localized shadow variation
+a close-up view with specular highlight response
+a close-up view with realistic light falloff
+a close-up view with depth-consistent shading
+a close-up view with view-dependent reflections
+a detailed view with fine-grained surface detail
+a detailed view with material-consistent texture
+a detailed view with micro-texture variation
+a detailed view with natural surface irregularity
+a detailed view with high-frequency local detail
+a detailed view with real-world material response
+an image characterized by fine-grained surface detail
+an image characterized by material-consistent texture
+an image characterized by micro-texture variation
+an image characterized by natural surface irregularity
+an image characterized by high-frequency local detail
+an image characterized by real-world material response
+a natural scene with fine-grained surface detail
+a natural scene with material-consistent texture
+a natural scene with micro-texture variation
+a natural scene with natural surface irregularity
+a natural scene with high-frequency local detail
+a natural scene with real-world material response
+a close-up view with fine-grained surface detail
+a close-up view with material-consistent texture
+a close-up view with micro-texture variation
+a close-up view with natural surface irregularity
+a close-up view with high-frequency local detail
+a close-up view with real-world material response
+a detailed view with camera-centered perspective
+a detailed view with depth-aware scale change
+a detailed view with occlusion-based layering
+a detailed view with foreshortened object parts
+a detailed view with viewpoint-consistent geometry
+a detailed view with distance-aware detail decay
+an image characterized by camera-centered perspective
+an image characterized by depth-aware scale change
+an image characterized by occlusion-based layering
+an image characterized by foreshortened object parts
+an image characterized by viewpoint-consistent geometry
+an image characterized by distance-aware detail decay
+a natural scene with camera-centered perspective
+a natural scene with depth-aware scale change
+a natural scene with occlusion-based layering
+a natural scene with foreshortened object parts
+a natural scene with viewpoint-consistent geometry
+a natural scene with distance-aware detail decay
+a close-up view with camera-centered perspective
+a close-up view with depth-aware scale change
+a close-up view with occlusion-based layering
+a close-up view with foreshortened object parts
+a close-up view with viewpoint-consistent geometry
+a close-up view with distance-aware detail decay
+a detailed view with background depth separation
+a detailed view with focus-centered framing
+a detailed view with environment-driven context
+a detailed view with naturally cropped scene layout
+a detailed view with foreground-background continuity
+a detailed view with scene-realistic spatial arrangement
+an image characterized by background depth separation
+an image characterized by focus-centered framing
+an image characterized by environment-driven context
+an image characterized by naturally cropped scene layout
+an image characterized by foreground-background continuity
+an image characterized by scene-realistic spatial arrangement
+a natural scene with background depth separation
+a natural scene with focus-centered framing
+a natural scene with environment-driven context
+a natural scene with naturally cropped scene layout
+a natural scene with foreground-background continuity
+a natural scene with scene-realistic spatial arrangement
+a close-up view with background depth separation
+a close-up view with focus-centered framing
+a close-up view with environment-driven context
+a close-up view with naturally cropped scene layout
+a close-up view with foreground-background continuity
+a close-up view with scene-realistic spatial arrangement

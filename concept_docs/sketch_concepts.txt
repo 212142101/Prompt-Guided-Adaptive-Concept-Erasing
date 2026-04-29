@@ -1,0 +1,96 @@
+a sparse depiction with thin stroke structure
+a sparse depiction with hand-drawn contour lines
+a sparse depiction with broken line continuity
+a sparse depiction with stroke-direction variation
+a sparse depiction with sparse line layering
+a sparse depiction with pressure-sensitive line weight
+an image characterized by thin stroke structure
+an image characterized by hand-drawn contour lines
+an image characterized by broken line continuity
+an image characterized by stroke-direction variation
+an image characterized by sparse line layering
+an image characterized by pressure-sensitive line weight
+a line-based view with thin stroke structure
+a line-based view with hand-drawn contour lines
+a line-based view with broken line continuity
+a line-based view with stroke-direction variation
+a line-based view with sparse line layering
+a line-based view with pressure-sensitive line weight
+a close-up view with thin stroke structure
+a close-up view with hand-drawn contour lines
+a close-up view with broken line continuity
+a close-up view with stroke-direction variation
+a close-up view with sparse line layering
+a close-up view with pressure-sensitive line weight
+a sparse depiction with minimal tonal fill
+a sparse depiction with hatching-based shading
+a sparse depiction with crosshatched dark regions
+a sparse depiction with sparse shadow indication
+a sparse depiction with line-built tonal variation
+a sparse depiction with unfinished fill regions
+an image characterized by minimal tonal fill
+an image characterized by hatching-based shading
+an image characterized by crosshatched dark regions
+an image characterized by sparse shadow indication
+an image characterized by line-built tonal variation
+an image characterized by unfinished fill regions
+a line-based view with minimal tonal fill
+a line-based view with hatching-based shading
+a line-based view with crosshatched dark regions
+a line-based view with sparse shadow indication
+a line-based view with line-built tonal variation
+a line-based view with unfinished fill regions
+a close-up view with minimal tonal fill
+a close-up view with hatching-based shading
+a close-up view with crosshatched dark regions
+a close-up view with sparse shadow indication
+a close-up view with line-built tonal variation
+a close-up view with unfinished fill regions
+a sparse depiction with contour-first object definition
+a sparse depiction with structure from boundary lines
+a sparse depiction with open contour segments
+a sparse depiction with simplified interior detail
+a sparse depiction with partial edge completion
+a sparse depiction with outline-dominant forms
+an image characterized by contour-first object definition
+an image characterized by structure from boundary lines
+an image characterized by open contour segments
+an image characterized by simplified interior detail
+an image characterized by partial edge completion
+an image characterized by outline-dominant forms
+a line-based view with contour-first object definition
+a line-based view with structure from boundary lines
+a line-based view with open contour segments
+a line-based view with simplified interior detail
+a line-based view with partial edge completion
+a line-based view with outline-dominant forms
+a close-up view with contour-first object definition
+a close-up view with structure from boundary lines
+a close-up view with open contour segments
+a close-up view with simplified interior detail
+a close-up view with partial edge completion
+a close-up view with outline-dominant forms
+a sparse depiction with paper-like mark texture
+a sparse depiction with graphite-like residue
+a sparse depiction with stroke-accumulated darkening
+a sparse depiction with eraser-like light gaps
+a sparse depiction with dry mark roughness
+a sparse depiction with grain-sensitive line appearance
+an image characterized by paper-like mark texture
+an image characterized by graphite-like residue
+an image characterized by stroke-accumulated darkening
+an image characterized by eraser-like light gaps
+an image characterized by dry mark roughness
+an image characterized by grain-sensitive line appearance
+a line-based view with paper-like mark texture
+a line-based view with graphite-like residue
+a line-based view with stroke-accumulated darkening
+a line-based view with eraser-like light gaps
+a line-based view with dry mark roughness
+a line-based view with grain-sensitive line appearance
+a close-up view with paper-like mark texture
+a close-up view with graphite-like residue
+a close-up view with stroke-accumulated darkening
+a close-up view with eraser-like light gaps
+a close-up view with dry mark roughness
+a close-up view with grain-sensitive line appearance
