@@ -173,6 +173,25 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
         feat = self.clip_model.encode_image(images).float()
         return _l2_normalize(feat)
 
+    def set_expert_trainable(self, domain: str, trainable: bool):
+        for param in self.experts[domain].parameters():
+            param.requires_grad = trainable
+
+    def set_all_experts_trainable(self, trainable: bool):
+        for domain in self.source_domains:
+            self.set_expert_trainable(domain, trainable)
+
+    def set_fused_classifier_trainable(self, trainable: bool):
+        for param in self.fused_classifier.parameters():
+            param.requires_grad = trainable
+
+    def forward_expert_from_features(self, image_feat: torch.Tensor, domain: str):
+        return self.experts[domain](image_feat, self.domain_concept_embeddings[domain])
+
+    def forward_expert(self, images: torch.Tensor, domain: str):
+        image_feat = self.encode_image(images)
+        return self.forward_expert_from_features(image_feat, domain)
+
     def forward(self, images: torch.Tensor):
         image_feat = self.encode_image(images)
 
@@ -186,9 +205,9 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
         projected_concepts = []
         adapted_features = []
         for domain in self.source_domains:
-            logits_i, raw_concepts_i, projected_concepts_i, adapted_feat_i = self.experts[domain](
+            logits_i, raw_concepts_i, projected_concepts_i, adapted_feat_i = self.forward_expert_from_features(
                 image_feat,
-                self.domain_concept_embeddings[domain],
+                domain,
             )
             expert_logits.append(logits_i)
             raw_concepts.append(raw_concepts_i)

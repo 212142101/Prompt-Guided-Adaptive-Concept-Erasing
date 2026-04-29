@@ -163,6 +163,42 @@ def build_pacs_loaders(
         transform=build_transforms(train=False),
     )
 
+    # Build one train/eval loader per source domain for strict domain-expert pretraining.
+    # 为严格的域专家预训练，额外构建每个源域各自的 train/eval loader。
+    source_domain_train_loaders = {}
+    source_domain_eval_loaders = {}
+    for domain in source_domains:
+        domain_train_ds = PACSSplitDataset(
+            data_root,
+            split_root,
+            [domain],
+            "train",
+            num_shots=num_shots,
+            seed=seed,
+            transform=build_transforms(train=True),
+        )
+        domain_eval_ds = PACSSplitDataset(
+            data_root,
+            split_root,
+            [domain],
+            "test",
+            transform=build_transforms(train=False),
+        )
+        source_domain_train_loaders[domain] = DataLoader(
+            domain_train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=True,
+        )
+        source_domain_eval_loaders[domain] = DataLoader(
+            domain_eval_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=True,
+        )
+
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
     source_eval_loader = DataLoader(source_eval_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
     target_eval_loader = DataLoader(target_eval_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
@@ -174,7 +210,48 @@ def build_pacs_loaders(
         "train_loader": train_loader,
         "source_eval_loader": source_eval_loader,
         "target_eval_loader": target_eval_loader,
+        "source_domain_train_loaders": source_domain_train_loaders,
+        "source_domain_eval_loaders": source_domain_eval_loaders,
         "class_names": train_ds.class_names,
         "source_domains": source_domains,
         "target_domain": target_domain,
+    }
+
+
+def build_single_domain_pacs_loaders(
+    data_root: str | os.PathLike,
+    split_root: str | os.PathLike,
+    domain: str,
+    batch_size: int,
+    num_workers: int = 4,
+    num_shots: int | None = None,
+    seed: int = 0,
+):
+    train_ds = PACSSplitDataset(
+        data_root,
+        split_root,
+        [domain],
+        "train",
+        num_shots=num_shots,
+        seed=seed,
+        transform=build_transforms(train=True),
+    )
+    eval_ds = PACSSplitDataset(
+        data_root,
+        split_root,
+        [domain],
+        "test",
+        transform=build_transforms(train=False),
+    )
+
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+    eval_loader = DataLoader(eval_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+
+    return {
+        "train_dataset": train_ds,
+        "eval_dataset": eval_ds,
+        "train_loader": train_loader,
+        "eval_loader": eval_loader,
+        "class_names": train_ds.class_names,
+        "domain": domain,
     }

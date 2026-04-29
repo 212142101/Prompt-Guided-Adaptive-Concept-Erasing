@@ -1,215 +1,156 @@
-# Draft Notes: Prompt-Routed Concept Experts
+# Draft Notes: Two-Stage Domain Concept Experts
 
 ## Working Title
 
-Prompt-Routed Concept Experts for Domain Generalization
+Two-Stage Prompt-Routed Domain Concept Experts for Domain Generalization
 
 中文可暂写为：
-提示路由的概念专家用于域泛化
+两阶段提示路由域概念专家用于域泛化
 
 ## One-Sentence Story
 
-We use source-only prompts to route an image across source-domain experts, let each expert reason through its own concept prior, and fuse the expert concepts into a shared bottleneck before classification.
+We pretrain one concept expert for each PACS domain once, store them in a reusable expert library, freeze those experts, and use source-only prompt routing to fuse only source experts when evaluating a held-out target domain.
 
-## Why This Version Is Different From The Old Prototype
+## Why This Version Is Cleaner
 
-The old prototype story was:
+The previous implementation still trained all source experts jointly inside each target run.
+That made the experts look more like routed branches than true domain experts.
 
-- prompt estimates a shift direction
-- concept erasing suppresses domain-aligned concepts
-- classification happens after adaptive erasing
+The new version is stricter:
 
-The current code story is different:
+1. pretrain one expert per PACS domain once
+2. store them as a reusable expert library
+3. freeze the source experts used by a target task
+4. train only the fusion head for the leave-one-domain-out task
+5. test target `A` using only source experts `B/C/D`
 
-- prompts are used as a source-domain router
-- each source domain has its own concept expert
-- concepts are fused before classification
-- auxiliary expert supervision uses domain labels during training
-
-So the draft should no longer describe the active method as "adaptive concept erasing". That name is now historical context, not the main implementation.
+This is a much cleaner story for domain generalization.
 
 ## Problem Setting
 
-We study domain generalization on PACS under leave-one-domain-out evaluation.
+We study PACS domain generalization with leave-one-domain-out evaluation.
 
 For each run:
 
 - one domain is held out as target
-- the other three domains are used as sources
-- target-domain prompts are excluded from routing
-- target-domain templates are excluded from the source-prompt zero-shot baseline
-
-This keeps the prompt side source-only at evaluation time.
+- the remaining three domains are sources
+- target-domain prompt templates are excluded from routing
+- source-only prompt zero-shot is reported as a stronger CLIP baseline
 
 ## Method Overview
 
 ### 1. Frozen CLIP backbone
 
-We use a frozen OpenAI CLIP image encoder as the shared visual backbone.
-Given an image `x`, we extract a normalized feature:
+Let:
 
 ```text
 z = CLIP_image(x)
 ```
 
-### 2. Source-only prompt routing
+where the CLIP image encoder is frozen.
 
-For each source domain `d`, we build a domain prototype by averaging CLIP text embeddings over domain templates and class names:
+### 2. Stage-1 expert-library pretraining
+
+For each PACS domain `d`, we pretrain one expert using only that domain's training split.
+
+Each expert contains:
+
+- a lightweight feature adapter
+- a domain-specific concept bank
+- a concept projector into a shared concept space
+- an expert classifier
+
+For expert `d`:
 
 ```text
-p_d = mean_t,c CLIP_text(template_d(c))
+z_d = norm(z + Adapter_d(z))
+a_d = z_d C_d^T
+h_d = Proj_d(a_d)
+y_d = Cls_d(h_d)
 ```
 
-For an image feature `z`, routing logits are:
+During stage 1, only expert `d` is updated on domain `d`, and the resulting checkpoint is reused across all later target runs.
 
-```text
-r_d = z^T p_d
-```
+### 3. Stage-2 source-only fusion
 
-and routing weights are:
+For a target run, the needed source experts are loaded from the global expert library and frozen.
+
+For a target run, we build routing weights using only source-domain prompt prototypes:
 
 ```text
 w = softmax(r / tau_prompt)
 ```
 
-The target-domain prompt templates are excluded from this routing pool.
-
-### 3. Domain concept experts
-
-Each source domain has its own expert. An expert contains:
-
-- a lightweight feature adapter
-- a domain-specific concept bank
-- a projection module into a shared concept space
-- an expert classifier
-
-For source domain `d`, the expert first adapts the frozen CLIP feature:
-
-```text
-z_d = norm(z + Adapter_d(z))
-```
-
-Then it computes raw concept activations with its own concept bank `C_d`:
-
-```text
-a_d = z_d C_d^T
-```
-
-and maps them into a shared fused concept space:
-
-```text
-h_d = Proj_d(a_d)
-```
-
-### 4. Concept fusion
-
-Instead of fusing expert logits directly, we fuse the projected concept vectors:
+Then we fuse only the source experts:
 
 ```text
 h = sum_d w_d h_d
+y = Cls_fuse(h)
 ```
 
-The final classifier reads only the fused concept vector:
-
-```text
-y = Classifier(h)
-```
-
-This makes concept fusion, rather than logit fusion, the center of the prediction path.
+Crucially, target-domain experts are not involved in that run.
 
 ## Training Objective
 
-The current implementation optimizes:
+### Stage 1
+
+For each source domain expert:
 
 ```text
-L = L_fused_cls + alpha * L_expert_cls + beta * L_prompt_entropy
-    + gamma * L_sparse + delta * L_stability
+L_stage1 = CE(y_d, y)
 ```
 
-where:
+### Stage 2
 
-- `L_fused_cls` is the main classification loss on the fused concept bottleneck
-- `L_expert_cls` is an auxiliary expert loss that uses batch domain labels to supervise the matched source expert
-- `L_prompt_entropy` regularizes routing sharpness
-- `L_sparse` and `L_stability` are legacy-compatible terms and are currently weak / near-zero in this expert version
-
-Important note:
-the current code uses domain-aware auxiliary supervision, but it is still a jointly trained multi-expert system rather than a fully separate two-stage "pretrain expert A/B/C/D independently" pipeline.
-
-## Baselines We Must Distinguish
-
-The code now exposes three distinct baselines / outputs:
-
-### 1. Vanilla CLIP
-
-Uses a generic class template:
+With all source experts frozen:
 
 ```text
-a photo of a {class}.
+L_stage2 = CE(y, y_true)
 ```
 
-This is the cleanest raw CLIP reference.
+This keeps the fusion stage focused on combining pretrained domain experts rather than rewriting them.
 
-### 2. Source-prompt zero-shot CLIP
+## Baselines To Report
 
-For a target domain, class embeddings are averaged only over source-domain prompt templates.
-Example: when evaluating `sketch`, only `art_painting`, `cartoon`, and `photo` templates are used.
+For each target domain, report:
 
-This is stronger than vanilla CLIP and should be reported separately.
+1. `vanilla CLIP`
+2. `source-prompt zero-shot CLIP`
+3. `two-stage domain experts`
 
-### 3. Prompt-routed concept experts
+Optionally:
 
-The trained model with:
-
-- source-only routing
-- domain experts
-- concept fusion
-- auxiliary expert supervision
+4. `shared-concept experts`
+5. `GuiDG`
 
 ## Main Ablation
 
-The most important ablation already supported in code is:
+The most natural ablation remains:
 
-### A. Domain-specific concepts
+- domain-specific concept banks
+- shared concept bank across experts
 
-Each source expert reads its own concept document.
+If domain-specific > shared, then concept priors are contributing beyond routing alone.
 
-### B. Shared concepts
+## Why This Story Helps
 
-All source experts share one concept bank:
+This version answers a likely reviewer concern:
 
-```text
---model_variant prompt_domain_experts_shared_concepts
-```
+> Are these really domain experts, or just jointly trained branches?
 
-If A > B, we gain evidence that domain-specific concept priors add something beyond prompt routing alone.
+Now the answer is cleaner:
 
-## Suggested Experimental Table
+- each expert in the reusable library is pretrained on its own domain
+- target runs only use source experts
+- fusion happens after experts are fixed
 
-For each PACS target domain, report:
+That makes the "domain expert" claim much easier to defend.
 
-- Vanilla CLIP
-- Source-prompt zero-shot CLIP
-- Prompt-routed experts with shared concepts
-- Prompt-routed experts with domain-specific concepts
-- GuiDG baseline
+## Next Experimental Step
 
-This will make the contribution much easier to explain.
+The most important next check is whether the stricter two-stage training improves:
 
-## Honest Positioning
+- `sketch`, where the previous setup already showed meaningful gains
+- `cartoon` and `photo`, where the previous setup often fell below the strong source-prompt baseline
 
-Right now the strongest truthful story is:
-
-> We start from frozen CLIP, use source-only prompts to route across source-domain concept experts, and classify from a prompt-fused concept bottleneck.
-
-This is a stronger and cleaner story than claiming we are still doing adaptive concept erasing, because the current active implementation no longer relies on erasing as the main mechanism.
-
-## Next Method Step
-
-If we want an even stricter domain-expert story later, the next refinement is:
-
-1. pretrain one expert on each domain separately
-2. freeze or partially freeze those experts
-3. test target `A` using only source experts `B/C/D`
-
-That would tighten the DG logic further, but it is not required to describe the current code honestly.
+If the new two-stage version preserves or improves sketch while reducing degradation on easier domains, it becomes a much stronger method story.
