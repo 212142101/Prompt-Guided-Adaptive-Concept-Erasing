@@ -4,7 +4,7 @@ import argparse
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .concept_bank import save_all_domain_concept_banks
+from .concept_bank import save_all_domain_concept_banks, save_concept_bank
 from .data import build_pacs_loaders
 from .model import PromptGuidedAdaptiveConceptErasing
 from .prompts import PACS_DOMAINS
@@ -28,6 +28,7 @@ class Config:
     num_workers: int = 4
     num_shots: int = 0
     model_variant: str = "prompt_domain_experts"
+    fused_concept_dim: int = 128
     alpha: float = 1.0
     beta: float = 0.01
     gamma: float = 0.001
@@ -56,6 +57,7 @@ def build_parser():
     parser.add_argument("--num_workers", type=int, default=Config.num_workers)
     parser.add_argument("--num_shots", type=int, default=Config.num_shots)
     parser.add_argument("--model_variant", default=Config.model_variant)
+    parser.add_argument("--fused_concept_dim", type=int, default=Config.fused_concept_dim)
     parser.add_argument("--alpha", type=float, default=Config.alpha)
     parser.add_argument("--beta", type=float, default=Config.beta)
     parser.add_argument("--gamma", type=float, default=Config.gamma)
@@ -89,9 +91,13 @@ def run_one(cfg):
         seed=cfg.seed,
     )
 
-    # Generate one domain-specific concept document per PACS domain.
-    # 为每个 PACS 域生成一份独立的 concept 文档。
-    domain_concept_bank = save_all_domain_concept_banks(run_dir / "concept_docs", max_concepts=180)
+    # Generate concept documents for the selected training regime.
+    # 根据当前实验设置生成 concept 文档。
+    if cfg.model_variant == "prompt_domain_experts_shared_concepts":
+        shared_concepts = save_concept_bank(run_dir / "shared_concept_bank.txt", max_concepts=180)
+        domain_concept_bank = {domain: shared_concepts for domain in PACS_DOMAINS}
+    else:
+        domain_concept_bank = save_all_domain_concept_banks(run_dir / "concept_docs", max_concepts=180)
 
     # The model uses prompt routing to fuse domain experts with domain-specific concept banks.
     # 模型用 prompt 路由融合多个域 expert，每个 expert 读自己的 concept bank。
@@ -103,6 +109,7 @@ def run_one(cfg):
         clip_type=cfg.clip_type,
         prompt_temp=cfg.prompt_temp,
         erase_temp=cfg.erase_temp,
+        fused_concept_dim=cfg.fused_concept_dim,
         device=cfg.device,
     )
     model = model.to(cfg.device)

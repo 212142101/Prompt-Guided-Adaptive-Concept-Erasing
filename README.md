@@ -1,186 +1,186 @@
-# Prompt-Routed Domain Experts with Concept Priors
-# 提示路由的域专家与概念先验
+# Prompt-Routed Concept Experts
+# 提示路由的概念专家
 
-This is a research prototype that combines the prompt-guidance intuition from `GUIDG/` with domain-specific concept priors inspired by concept bottleneck methods.
-这是一个研究原型，把 `GUIDG/` 的 prompt guidance 思路和 concept bottleneck 风格的域特定概念先验结合起来。
+This folder now contains a research prototype for PACS domain generalization built on top of frozen OpenAI CLIP.
+这个文件夹现在对应一个基于冻结 OpenAI CLIP 的 PACS 域泛化研究原型。
 
-The current implementation uses OpenAI CLIP as an external dependency from `requirements.txt`; the CLIP source code is not vendored into this folder.
-当前实现通过 `requirements.txt` 安装 OpenAI CLIP 作为外部依赖；本文件夹里没有内置 CLIP 源码。
+The current implementation is no longer the original "adaptive concept erasing" prototype. The active code path is closer to:
+当前实现已经不再是最早那版 “adaptive concept erasing” 原型，而更接近：
+
+> source-only prompt routing + per-domain concept experts + prompt-fused concept bottleneck
+> source-only prompt 路由 + 每域概念专家 + prompt 融合概念瓶颈
 
 ## 1. Core Idea
-## 1. 核心想法
 
-We use source-domain prompts as a router.
-我们把 source-domain prompts 用作路由器。
+For each leave-one-domain-out PACS run:
 
-For each leave-one-domain-out setting, the target-domain prompt templates are excluded. The model builds one expert per source domain, lets each expert read its own domain-specific concept document, and uses source-only prompt routing weights to fuse the expert logits.
-在每个留一域设置中，目标域的 prompt 模板会被排除。模型为每个源域构建一个 expert，每个 expert 读取自己的域特定 concept 文档，再用 source-only prompt routing 权重融合各 expert 的 logits。
+1. choose one target domain;
+2. use the other three domains as sources;
+3. build one expert for each source domain;
+4. let every expert read its own concept document;
+5. use source-domain prompts to compute routing weights;
+6. fuse expert concepts, not expert logits;
+7. classify from the fused concept representation.
 
-In short:
-一句话概括：
+The key design choice is that the target-domain prompts are excluded from routing and from the source-prompt zero-shot baseline.
+关键设计是：目标域 prompt 不参与路由，也不参与 source-prompt zero-shot baseline。
 
-> prompts route the sample, domain experts classify it, concept documents provide expert-specific priors.
-> prompt 负责路由样本，域专家负责分类，concept 文档提供 expert-specific 先验。
+## 2. Current Model
 
-## 2. What Is New
-## 2. 创新点
+The active model is defined in [src/model.py](/home/kwh/python_projects/GUIGD_AND_LANCE/Prompt-Guided%20Adaptive%20Concept%20Erasing/src/model.py:1).
 
-The current novelty is **source-only prompt-routed domain experts**:
-当前创新点是 **source-only prompt-routed domain experts**：
+Pipeline:
 
-1. build source-domain prompt prototypes with frozen CLIP text encoder;
-2. compute a soft routing distribution for each image using only source-domain prompts;
-3. build one trainable expert for each source domain;
-4. give every expert its own domain-specific concept document;
-5. compute expert logits through concept activations;
-6. fuse expert logits with the prompt routing weights.
+1. encode the image with frozen CLIP `ViT-L/14`;
+2. compare image features against source-domain prompt prototypes;
+3. turn similarities into `prompt_weights`;
+4. run all source experts on the shared CLIP feature;
+5. compute domain-specific raw concept activations inside each expert;
+6. project each expert's concept vector into a shared fused concept space;
+7. take the prompt-weighted sum of projected concepts;
+8. classify from the fused concept vector.
 
-This is different from vanilla CLIP and from a pure GuiDG-style prompt method: prompts are used as an expert router, while concept documents define expert-specific text priors.
-这不同于 vanilla CLIP，也不同于纯 GuiDG-style prompt 方法：prompt 被用作 expert router，而 concept 文档用于定义每个 expert 的文本先验。
+Important tensors:
 
-## 3. Method Overview
-## 3. 方法概览
+- `prompt_weights`: soft routing over source domains
+- `expert_logits`: per-expert class predictions
+- `expert_raw_concepts`: per-expert concept activations before projection
+- `expert_projected_concepts`: per-expert concept vectors in the shared fused space
+- `gated_concepts`: currently the fused concept vector used for classification
 
-The current PACS prototype follows this pipeline:
-当前 PACS 原型的流程是：
+## 3. Training Logic
 
-1. load PACS source domains and one target domain;
-2. save one concept document per PACS domain;
-3. initialize one expert per source domain only;
-4. encode the image with frozen CLIP;
-5. route the image with source-only prompt prototypes;
-6. compute concept activations inside each source-domain expert;
-7. classify with each expert;
-8. fuse expert logits with prompt routing weights.
+The training loop is in [src/trainer.py](/home/kwh/python_projects/GUIGD_AND_LANCE/Prompt-Guided%20Adaptive%20Concept%20Erasing/src/trainer.py:1).
 
-The model uses:
-模型中使用的主要量是：
-
-- `prompt_weights`: soft routing over source-domain prompt prototypes
-- `expert_logits`: logits from source-domain experts
-- `raw_concepts`: weighted source-domain concept activations for logging
-- `zero_shot_logits`: source-only prompt ensemble CLIP baseline
-
-## 4. Loss Function
-## 4. 损失函数
-
-The current training objective is:
-当前训练目标写成：
+The current objective is:
 
 ```text
-L = L_cls + alpha * L_erase + beta * L_prompt_entropy + gamma * L_sparse + delta * L_stability
+L = L_fused_cls + alpha * L_expert_cls + beta * L_prompt_entropy
+    + gamma * L_sparse + delta * L_stability
 ```
 
-For the current prompt-domain-experts model, `L_erase`, `L_sparse`, and `L_stability` are effectively zero because the new model no longer performs adaptive erasing. The active terms are mainly classification loss and the prompt entropy regularizer.
-对于当前 prompt-domain-experts 模型，`L_erase`、`L_sparse` 和 `L_stability` 实际上为零，因为新模型不再执行 adaptive erasing。主要起作用的是分类损失和 prompt entropy 正则。
+In practice:
 
-- `L_cls`: classification loss
-- `L_prompt_entropy`: prompt routing regularizer
-- `L_erase`, `L_sparse`, `L_stability`: legacy-compatible terms, currently zero in the expert model
+- `L_fused_cls`: classification loss on the fused concept bottleneck
+- `L_expert_cls`: auxiliary expert supervision using the batch `domain_id`
+- `L_prompt_entropy`: routing regularizer
+- `L_sparse` and `L_stability`: legacy-compatible terms, currently near zero in this model
+- `L_erase`: legacy-compatible only, not active in the current expert model
 
-Default values in the prototype:
-原型中的默认值：
+The important change versus the previous version is that concept fusion is now the main prediction path, and training explicitly uses `domain_id` to supervise matched source experts.
+相对上一版最重要的变化是：现在主预测路径是概念融合，而且训练显式用 `domain_id` 给匹配的源域 expert 加辅助监督。
 
-- `alpha = 1.0`
-- `beta = 0.01`
-- `gamma = 0.001`
-- `delta = 0.01`
+## 4. Baselines Reported
 
-## 5. PACS Setup
-## 5. PACS 设置
+Each run now reports three different views:
 
-We use PACS with leave-one-domain-out evaluation.
-我们使用 PACS 的留一域测试设置。
+1. `vanilla CLIP`
+   uses a generic prompt: `a photo of a {class}.`
+2. `source-prompt zero-shot`
+   averages only the source-domain prompt templates for each class
+3. `trained prompt-routed concept experts`
+   the full model trained on source domains
 
-For a chosen target domain, the other three domains are source domains.
-当选择一个目标域时，其余三个域作为源域。
+This matters because the source-prompt baseline is stronger than vanilla CLIP and should not be mislabeled as "raw CLIP".
+这一点很重要：source-prompt baseline 比 vanilla CLIP 强，不能再把它误叫成 “原生 CLIP”。
 
-Default data paths:
-默认数据路径：
+## 5. Ablation Switch
+
+`run.py` supports two model settings:
+
+- `prompt_domain_experts`
+  each source domain gets its own concept document
+- `prompt_domain_experts_shared_concepts`
+  all source experts share one concept bank
+
+This is the main ablation for testing whether domain-specific concept priors really help.
+这是当前最关键的消融，用来验证 domain-specific concept priors 是否真的有贡献。
+
+## 6. PACS Protocol
+
+We use leave-one-domain-out evaluation on PACS:
+
+- `art_painting`
+- `cartoon`
+- `photo`
+- `sketch`
+
+Example:
+
+- target = `sketch`
+- source = `art_painting`, `cartoon`, `photo`
+
+Data defaults:
 
 - images: `/home/data/dg_dataset/pacs/images/kfold`
 - splits: `/home/data/dg_dataset/pacs/splits`
 
-## 6. Directory Layout
-## 6. 目录结构
+## 7. Files
 
 ```text
 Prompt-Guided Adaptive Concept Erasing/
   README.md
+  DRAFT.md
   requirements.txt
+  concept_docs/
   scripts/
-    pacs_full.sh
   src/
-    run.py
-    model.py
-    data.py
     concept_bank.py
-    prompts.py
+    data.py
     losses.py
+    model.py
+    prompts.py
+    run.py
     trainer.py
     utils.py
-  concept_docs/
-  logs/
 ```
 
-## 7. Run
-## 7. 运行方式
+## 8. Run
 
-Install dependencies first:
-先安装依赖：
+Install:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Run all four PACS target domains:
-跑完 PACS 的四个测试域：
+Single PACS target:
 
 ```bash
-cd "/home/kwh/python_projects/GUIGD_AND_LANCE/Prompt-Guided Adaptive Concept Erasing"
-bash scripts/pacs_full.sh
+python -m src.run --dataset PACS --target_domain sketch --epochs 10 --batch_size 32
 ```
 
-Run a single target domain:
-只跑一个目标域：
+Shared-concept ablation:
 
 ```bash
-python -m src.run --dataset PACS --target_domain sketch
+python -m src.run --dataset PACS --target_domain sketch --epochs 10 --batch_size 32 \
+  --model_variant prompt_domain_experts_shared_concepts
 ```
 
-## 8. Outputs
-## 8. 输出文件
+Run all four targets:
 
-Each run creates one folder under `logs/PACS/`.
-每次运行都会在 `logs/PACS/` 下创建一个目录。
+```bash
+python -m src.run --dataset PACS --target_domain all --epochs 10 --batch_size 32
+```
 
-Typical outputs:
-典型输出包括：
+## 9. Outputs
 
-- `train.log`: epoch-wise training and evaluation logs
-- `config.json`: resolved configuration for reproducibility
-- `concept_docs/`: generated domain-specific concept documents
-- `best.pt`: best checkpoint by target accuracy
-- `latest.pt`: latest checkpoint
-- `summary.json`: final summary with best and zero-shot results
+Each run creates one folder under `logs/PACS/` with:
 
-## 9. Suggested Ablations
-## 9. 建议的消融实验
+- `train.log`
+- `config.json`
+- `summary.json`
+- `best.pt`
+- `latest.pt`
+- `concept_docs/` or `shared_concept_bank.txt`
 
-To make the method paper-ready, compare at least these variants:
-为了让方法更像论文，建议至少比较以下版本：
+`summary.json` stores:
 
-1. `LANCE` style concept erasing only
-2. `GUIDG` style prompt routing only
-3. prompt routing + static erasing
-4. prompt routing + adaptive erasing
-5. full model with stability regularization
+- best source/target accuracy
+- vanilla zero-shot metrics
+- source-prompt zero-shot metrics
 
 ## 10. Notes
-## 10. 说明
 
-This is a prototype, not a final paper implementation.
-这是原型代码，不是最终论文实现。
-
-The main idea is already encoded in the codebase, but the exact paper-level design still needs ablations, tuning, and possibly a stronger concept bank construction strategy.
-核心思路已经写进代码，但真正达到论文级别，仍然需要消融实验、参数调优，以及更强的 concept bank 构造策略。
+- CLIP is used as an external dependency from `requirements.txt`; the CLIP source code is not vendored into this folder.
+- This is still a prototype. The code path is now aligned with prompt-routed concept experts, but the paper story and ablations still need more cleanup.
+- If you want a stricter "pretrain one expert per domain, then exclude the target expert at test time" setup, that is a possible next step, but it is not the exact training logic of the current code.

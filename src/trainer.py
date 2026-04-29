@@ -38,24 +38,36 @@ class Trainer:
             "source_acc": 0.0,
             "target_acc": 0.0,
         }
+        self.source_domain_ids = torch.tensor(self.model.source_domain_ids, device=self.device, dtype=torch.long)
 
-    def _step_losses(self, logits, labels, aux):
-        # Main loss = classification + erasing + routing regularizers.
-        # 主损失 = 分类 + 擦除 + 路由正则项。
+    def _step_losses(self, logits, labels, domain_ids, aux):
+        # Main loss = fused classification + expert-domain supervision + routing regularizers.
+        # 主损失 = 融合分类 + expert 域监督 + 路由正则项。
         cls = classification_loss(logits, labels)
+        expert_cls = logits.new_tensor(0.0)
+        active_expert_count = 0
+        for expert_idx, source_domain_id in enumerate(self.source_domain_ids):
+            mask = domain_ids == source_domain_id
+            if mask.any():
+                expert_cls = expert_cls + classification_loss(aux["expert_logits"][mask, expert_idx], labels[mask])
+                active_expert_count += 1
+        if active_expert_count > 0:
+            expert_cls = expert_cls / active_expert_count
         erase = adaptive_erasing_loss(aux["raw_concepts"], aux["erase_mask"])
         entropy = prompt_entropy_loss(aux["prompt_weights"])
         sparse = sparsity_loss(aux["erase_mask"])
         stable = stability_loss(aux["raw_concepts"], aux["gated_concepts"], aux["erase_mask"])
         total = (
             cls
-            + self.cfg.alpha * erase
+            + self.cfg.alpha * expert_cls
             + self.cfg.beta * entropy
             + self.cfg.gamma * sparse
             + self.cfg.delta * stable
+            + 0.0 * erase
         )
         return total, {
             "cls_loss": cls.item(),
+            "expert_cls_loss": expert_cls.item(),
             "erase_loss": erase.item(),
             "entropy_loss": entropy.item(),
             "sparse_loss": sparse.item(),
@@ -68,16 +80,17 @@ class Trainer:
         acc_meter = AverageMeter()
         last_parts = {}
 
-        for images, labels, _, _ in self.train_loader:
+        for images, labels, domain_ids, _ in self.train_loader:
             # Each batch contains image, class label, domain id, and path.
             # 每个 batch 包含图像、类别标签、域编号和路径。
             images = images.to(self.device, non_blocking=True)
             labels = labels.to(self.device, non_blocking=True)
+            domain_ids = domain_ids.to(self.device, non_blocking=True)
 
             self.optimizer.zero_grad(set_to_none=True)
             with torch.cuda.amp.autocast(enabled=self.cfg.amp and self.device.type == "cuda"):
                 logits, aux = self.model(images)
-                loss, parts = self._step_losses(logits, labels, aux)
+                loss, parts = self._step_losses(logits, labels, domain_ids, aux)
 
             if self.scaler.is_enabled():
                 self.scaler.scale(loss).backward()
@@ -99,22 +112,21 @@ class Trainer:
         }
 
     @torch.no_grad()
-    def evaluate(self, loader, use_zero_shot: bool = False):
+    def evaluate(self, loader, baseline: str | None = None):
         self.model.eval()
         loss_meter = AverageMeter()
         acc_meter = AverageMeter()
 
         for images, labels, _, _ in loader:
-            # Zero-shot uses CLIP class prompts; non-zero-shot uses the trained classifier.
-            # zero-shot 走 CLIP 类别 prompt，非 zero-shot 走训练后的分类器。
             images = images.to(self.device, non_blocking=True)
             labels = labels.to(self.device, non_blocking=True)
-            if use_zero_shot:
-                logits = self.model.zero_shot_logits(images)
-                loss = classification_loss(logits, labels)
+            if baseline == "source_prompt":
+                logits = self.model.source_prompt_zeroshot_logits(images)
+            elif baseline == "vanilla":
+                logits = self.model.vanilla_zeroshot_logits(images)
             else:
-                logits, aux = self.model(images)
-                loss = classification_loss(logits, labels)
+                logits, _ = self.model(images)
+            loss = classification_loss(logits, labels)
             batch_size = images.size(0)
             loss_meter.update(loss.item(), batch_size)
             acc_meter.update(accuracy(logits, labels), batch_size)
@@ -135,17 +147,24 @@ class Trainer:
         self.logger.info(f"Batch size: {self.cfg.batch_size}")
         self.logger.info("=" * 80)
 
-        zero_shot_source = self.evaluate(self.source_eval_loader, use_zero_shot=True)
-        zero_shot_target = self.evaluate(self.target_eval_loader, use_zero_shot=True)
+        vanilla_zero_shot_source = self.evaluate(self.source_eval_loader, baseline="vanilla")
+        vanilla_zero_shot_target = self.evaluate(self.target_eval_loader, baseline="vanilla")
+        source_prompt_zero_shot_source = self.evaluate(self.source_eval_loader, baseline="source_prompt")
+        source_prompt_zero_shot_target = self.evaluate(self.target_eval_loader, baseline="source_prompt")
         self.logger.info(
-            f"Zero-shot | source_acc={zero_shot_source['acc']:.3f} | target_acc={zero_shot_target['acc']:.3f}"
+            "Zero-shot vanilla | source_acc=%.3f | target_acc=%.3f"
+            % (vanilla_zero_shot_source["acc"], vanilla_zero_shot_target["acc"])
+        )
+        self.logger.info(
+            "Zero-shot source-prompt | source_acc=%.3f | target_acc=%.3f"
+            % (source_prompt_zero_shot_source["acc"], source_prompt_zero_shot_target["acc"])
         )
 
         for epoch in range(1, self.cfg.epochs + 1):
             start = time.time()
             train_stats = self.train_one_epoch(epoch)
-            source_stats = self.evaluate(self.source_eval_loader, use_zero_shot=False)
-            target_stats = self.evaluate(self.target_eval_loader, use_zero_shot=False)
+            source_stats = self.evaluate(self.source_eval_loader)
+            target_stats = self.evaluate(self.target_eval_loader)
 
             if target_stats["acc"] > self.best["target_acc"]:
                 self.best = {
@@ -160,7 +179,7 @@ class Trainer:
             elapsed = time.time() - start
             self.logger.info(
                 "Epoch %03d | time=%.1fs | train_acc=%.3f | source_acc=%.3f | target_acc=%.3f | "
-                "cls=%.4f | erase=%.4f | entropy=%.4f | sparse=%.4f | stable=%.4f | best=%.3f @ %d"
+                "cls=%.4f | expert_cls=%.4f | entropy=%.4f | sparse=%.4f | stable=%.4f | best=%.3f @ %d"
                 % (
                     epoch,
                     elapsed,
@@ -168,7 +187,7 @@ class Trainer:
                     source_stats["acc"],
                     target_stats["acc"],
                     train_stats["cls_loss"],
-                    train_stats["erase_loss"],
+                    train_stats["expert_cls_loss"],
                     train_stats["entropy_loss"],
                     train_stats["sparse_loss"],
                     train_stats["stability_loss"],
@@ -179,8 +198,10 @@ class Trainer:
 
         summary = {
             "best": self.best,
-            "zero_shot_source": zero_shot_source,
-            "zero_shot_target": zero_shot_target,
+            "vanilla_zero_shot_source": vanilla_zero_shot_source,
+            "vanilla_zero_shot_target": vanilla_zero_shot_target,
+            "source_prompt_zero_shot_source": source_prompt_zero_shot_source,
+            "source_prompt_zero_shot_target": source_prompt_zero_shot_target,
         }
         save_json(self.run_dir / "summary.json", summary)
         self.logger.info(f"Finished. Best target acc={self.best['target_acc']:.3f} @ epoch {self.best['epoch']}")

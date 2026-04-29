@@ -10,6 +10,9 @@ import torch.nn.functional as F
 from .prompts import DOMAIN_TEMPLATES, PACS_DOMAINS
 
 
+GENERIC_CLIP_TEMPLATE = "a photo of a {}."
+
+
 def _l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-8) -> torch.Tensor:
     # Normalize feature vectors to unit length.
     # 将特征归一化到单位长度。
@@ -26,26 +29,33 @@ def _encode_texts(clip_model, texts: List[str], device) -> torch.Tensor:
 
 
 class DomainExpert(nn.Module):
-    def __init__(self, input_dim: int, concept_dim: int, num_classes: int):
+    def __init__(self, input_dim: int, concept_dim: int, fused_concept_dim: int, num_classes: int):
         super().__init__()
-        # A lightweight domain adapter lets each expert reinterpret shared CLIP features.
-        # 轻量域适配器让每个 expert 在共享 CLIP 特征上学习自己的偏好。
+        # Each expert adapts shared CLIP features before computing concept activations.
+        # 每个 expert 先适配共享 CLIP 特征，再计算 concept activation。
         self.adapter = nn.Sequential(
             nn.LayerNorm(input_dim),
             nn.Linear(input_dim, input_dim),
             nn.GELU(),
             nn.Linear(input_dim, input_dim),
         )
-        self.classifier = nn.Sequential(
+        self.concept_projector = nn.Sequential(
             nn.LayerNorm(concept_dim),
-            nn.Linear(concept_dim, num_classes),
+            nn.Linear(concept_dim, fused_concept_dim),
+            nn.GELU(),
+            nn.Linear(fused_concept_dim, fused_concept_dim),
+        )
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(fused_concept_dim),
+            nn.Linear(fused_concept_dim, num_classes),
         )
 
     def forward(self, image_feat: torch.Tensor, concept_embeddings: torch.Tensor):
         adapted_feat = _l2_normalize(image_feat + self.adapter(image_feat))
-        concept_acts = adapted_feat @ concept_embeddings.T
-        logits = self.classifier(concept_acts)
-        return logits, concept_acts, adapted_feat
+        raw_concepts = adapted_feat @ concept_embeddings.T
+        projected_concepts = self.concept_projector(raw_concepts)
+        expert_logits = self.classifier(projected_concepts)
+        return expert_logits, raw_concepts, projected_concepts, adapted_feat
 
 
 class PromptGuidedAdaptiveConceptErasing(nn.Module):
@@ -58,6 +68,7 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
         clip_type: str = "ViT-L/14",
         prompt_temp: float = 0.07,
         erase_temp: float = 4.0,
+        fused_concept_dim: int = 128,
         device: torch.device | str = "cuda:0",
     ):
         super().__init__()
@@ -68,29 +79,28 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
         self.target_domain = target_domain
         self.prompt_temp = prompt_temp
         self.erase_temp = erase_temp
+        self.fused_concept_dim = fused_concept_dim
+        self.routing_domains = list(self.source_domains)
+        self.source_domain_ids = [PACS_DOMAINS.index(domain) for domain in self.source_domains]
 
         self.clip_model, _ = clip.load(clip_type, device=self.device, jit=False)
         for param in self.clip_model.parameters():
             param.requires_grad = False
 
         self.embed_dim = self.clip_model.visual.output_dim
-        # Source-only prompt routing avoids leaking target-domain templates.
-        # 只用 source-domain prompt 做路由，避免泄露 target-domain 模板。
-        self.routing_domains = list(self.source_domains)
-
-        # Domain prototypes summarize prompt space for each source PACS domain.
-        # 域原型只为 source PACS 域构建。
         self.domain_prototypes = nn.Parameter(
             _l2_normalize(self._build_domain_prototypes().to(self.device)),
             requires_grad=False,
         )
-        self.class_embeddings = nn.Parameter(
-            _l2_normalize(self._build_class_embeddings().to(self.device)),
+        self.source_prompt_class_embeddings = nn.Parameter(
+            _l2_normalize(self._build_source_prompt_class_embeddings().to(self.device)),
+            requires_grad=False,
+        )
+        self.vanilla_class_embeddings = nn.Parameter(
+            _l2_normalize(self._build_vanilla_class_embeddings().to(self.device)),
             requires_grad=False,
         )
 
-        # Each source domain has its own concept document, concept embeddings, and expert head.
-        # 每个源域都有独立的 concept 文档、concept embedding 和 expert head。
         self.domain_concept_embeddings = nn.ParameterDict()
         self.experts = nn.ModuleDict()
         for domain in self.source_domains:
@@ -100,11 +110,14 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
             self.experts[domain] = DomainExpert(
                 input_dim=self.embed_dim,
                 concept_dim=len(concept_names),
+                fused_concept_dim=self.fused_concept_dim,
                 num_classes=len(self.class_names),
             )
 
-    def _domain_index(self, domain: str) -> int:
-        return PACS_DOMAINS.index(domain)
+        self.fused_classifier = nn.Sequential(
+            nn.LayerNorm(self.fused_concept_dim),
+            nn.Linear(self.fused_concept_dim, len(self.class_names)),
+        )
 
     def _build_concept_embeddings(self, concept_names: List[str]) -> torch.Tensor:
         return _encode_texts(self.clip_model, concept_names, self.device)
@@ -119,7 +132,7 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
             prototypes.append(emb.mean(dim=0))
         return torch.stack(prototypes, dim=0)
 
-    def _build_class_embeddings(self) -> torch.Tensor:
+    def _build_source_prompt_class_embeddings(self) -> torch.Tensor:
         class_tokens = [name.replace("_", " ") for name in self.class_names]
         class_embeddings = []
         for cls in class_tokens:
@@ -132,12 +145,29 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
             class_embeddings.append(emb.mean(dim=0))
         return torch.stack(class_embeddings, dim=0)
 
-    def zero_shot_logits(self, images: torch.Tensor) -> torch.Tensor:
-        image_feat = self.encode_image(images)
-        return image_feat @ self.class_embeddings.T
+    def _build_vanilla_class_embeddings(self) -> torch.Tensor:
+        class_tokens = [name.replace("_", " ") for name in self.class_names]
+        prompts = [GENERIC_CLIP_TEMPLATE.format(cls) for cls in class_tokens]
+        return _encode_texts(self.clip_model, prompts, self.device)
 
-    def zero_shot_logits_from_features(self, image_feat: torch.Tensor) -> torch.Tensor:
-        return image_feat @ self.class_embeddings.T
+    def source_prompt_zeroshot_logits(self, images: torch.Tensor) -> torch.Tensor:
+        image_feat = self.encode_image(images)
+        return image_feat @ self.source_prompt_class_embeddings.T
+
+    def vanilla_zeroshot_logits(self, images: torch.Tensor) -> torch.Tensor:
+        image_feat = self.encode_image(images)
+        return image_feat @ self.vanilla_class_embeddings.T
+
+    def zero_shot_logits(self, images: torch.Tensor) -> torch.Tensor:
+        # Keep backward compatibility with the trainer's existing call site.
+        # 兼容 trainer 里已有的 zero-shot 调用。
+        return self.source_prompt_zeroshot_logits(images)
+
+    def source_prompt_zeroshot_logits_from_features(self, image_feat: torch.Tensor) -> torch.Tensor:
+        return image_feat @ self.source_prompt_class_embeddings.T
+
+    def vanilla_zeroshot_logits_from_features(self, image_feat: torch.Tensor) -> torch.Tensor:
+        return image_feat @ self.vanilla_class_embeddings.T
 
     def encode_image(self, images: torch.Tensor) -> torch.Tensor:
         feat = self.clip_model.encode_image(images).float()
@@ -146,48 +176,44 @@ class PromptGuidedAdaptiveConceptErasing(nn.Module):
     def forward(self, images: torch.Tensor):
         image_feat = self.encode_image(images)
 
-        # Prompt routing estimates how much the sample resembles each domain prototype.
-        # prompt 路由估计样本更像哪个域的原型。
+        # Prompt routing only sees source-domain prompt prototypes.
+        # prompt 路由只看 source-domain prompt prototypes。
         prompt_logits = image_feat @ self.domain_prototypes.T
         prompt_weights = F.softmax(prompt_logits / self.prompt_temp, dim=-1)
-        source_prompt_weights = prompt_weights
 
         expert_logits = []
-        expert_concepts = []
+        raw_concepts = []
+        projected_concepts = []
         adapted_features = []
         for domain in self.source_domains:
-            logits_i, concepts_i, adapted_feat_i = self.experts[domain](
+            logits_i, raw_concepts_i, projected_concepts_i, adapted_feat_i = self.experts[domain](
                 image_feat,
                 self.domain_concept_embeddings[domain],
             )
             expert_logits.append(logits_i)
-            expert_concepts.append(concepts_i)
+            raw_concepts.append(raw_concepts_i)
+            projected_concepts.append(projected_concepts_i)
             adapted_features.append(adapted_feat_i)
 
-        stacked_logits = torch.stack(expert_logits, dim=1)
-        fused_logits = (source_prompt_weights.unsqueeze(-1) * stacked_logits).sum(dim=1)
+        stacked_expert_logits = torch.stack(expert_logits, dim=1)
+        stacked_projected_concepts = torch.stack(projected_concepts, dim=1)
+        fused_concepts = (prompt_weights.unsqueeze(-1) * stacked_projected_concepts).sum(dim=1)
+        fused_logits = self.fused_classifier(fused_concepts)
 
-        # Aggregate source-domain concept activations for logging and regularizer compatibility.
-        # 聚合源域概念激活，便于日志记录和兼容现有训练接口。
-        weighted_concepts = []
-        for idx, concepts_i in enumerate(expert_concepts):
-            weighted_concepts.append(concepts_i * source_prompt_weights[:, idx].unsqueeze(-1))
-        fused_concepts = torch.cat(weighted_concepts, dim=-1)
-        erase_mask = torch.zeros_like(fused_concepts)
-        shift_scores = erase_mask
         prompt_proto = prompt_weights @ self.domain_prototypes
         fused_feature = torch.stack(adapted_features, dim=1)
-        fused_feature = (source_prompt_weights.unsqueeze(-1) * fused_feature).sum(dim=1)
+        fused_feature = (prompt_weights.unsqueeze(-1) * fused_feature).sum(dim=1)
 
         return fused_logits, {
             "raw_concepts": fused_concepts,
             "gated_concepts": fused_concepts,
-            "erase_mask": erase_mask,
+            "erase_mask": torch.zeros_like(fused_concepts),
             "prompt_weights": prompt_weights,
-            "source_prompt_weights": source_prompt_weights,
-            "shift_scores": shift_scores,
             "prompt_proto": prompt_proto,
-            "expert_logits": stacked_logits,
-            "zero_shot_logits": self.zero_shot_logits_from_features(image_feat),
+            "expert_logits": stacked_expert_logits,
+            "expert_raw_concepts": raw_concepts,
+            "expert_projected_concepts": stacked_projected_concepts,
+            "source_prompt_zero_shot_logits": self.source_prompt_zeroshot_logits_from_features(image_feat),
+            "vanilla_zero_shot_logits": self.vanilla_zeroshot_logits_from_features(image_feat),
             "fused_feature": fused_feature,
         }
