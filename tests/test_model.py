@@ -16,6 +16,7 @@ from residual_clip.model import (
     _clip_uncertainty_features,
     _build_mlp,
 )
+from residual_clip.attention import OutputReliabilityRouter
 from residual_clip.training import coral_loss, residual_loss, expert_residual_loss, accuracy_from_logits
 from residual_clip.config import ExperimentConfig
 
@@ -150,7 +151,30 @@ def test_residual_loss():
     }
     loss, stats = residual_loss(final_logits, clip_logits, labels, aux, cfg)
     assert loss > 0
-    assert all(k in stats for k in ["ce", "kl", "delta_l2", "gate_l1", "gate_clip_correct"])
+    assert all(k in stats for k in ["ce", "kl", "delta_l2", "gate_l1", "gate_anchor_correct"])
+
+
+def test_output_reliability_router_v2_forward_and_select():
+    """Test V2 reliability features and hard/top-k selection shapes."""
+    model = OutputReliabilityRouter(
+        feature_dim=512,
+        num_classes=7,
+        num_branches=5,
+        hidden_dim=64,
+        score_temperature=0.15,
+        select_margin=0.1,
+        topk_fusion=2,
+    )
+    features = torch.randn(16, 512)
+    branches = torch.randn(16, 5, 7)
+    logits, weights = model(features, branches)
+    selected_logits, selected_weights = model.select_logits(features, branches)
+    rel = model.reliability_features(branches)
+    assert rel.shape == (16, 5, 16)
+    assert logits.shape == (16, 7)
+    assert weights.shape == (16, 5, 7)
+    assert selected_logits.shape == (16, 7)
+    assert selected_weights.shape == (16, 5, 7)
 
 
 def test_expert_residual_loss():
@@ -206,6 +230,7 @@ if __name__ == "__main__":
     test_text_feature_residual_prompt_dg_forward()
     test_coral_loss()
     test_residual_loss()
+    test_output_reliability_router_v2_forward_and_select()
     test_expert_residual_loss()
     test_accuracy_from_logits()
     test_model_parameter_count()

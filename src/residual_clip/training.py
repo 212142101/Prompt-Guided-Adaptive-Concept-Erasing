@@ -39,36 +39,36 @@ def _covariance(x: torch.Tensor) -> torch.Tensor:
     return (x.T @ x) / (x.size(0) - 1)
 
 
-def residual_loss(final_logits, clip_logits, labels, aux, cfg):
+def residual_loss(final_logits, anchor_logits, labels, aux, cfg):
     ce = F.cross_entropy(final_logits, labels)
     kl = F.kl_div(
         F.log_softmax(final_logits, dim=-1),
-        F.softmax(clip_logits.detach(), dim=-1),
+        F.softmax(anchor_logits.detach(), dim=-1),
         reduction="batchmean",
     )
     delta_l2 = aux["delta"].pow(2).mean()
     gate_l1 = aux["gate"].mean()
-    clip_correct = clip_logits.detach().argmax(dim=-1).eq(labels).float().view(-1, 1)
-    gate_clip_correct = (aux["gate"].pow(2) * clip_correct).mean()
+    anchor_correct = anchor_logits.detach().argmax(dim=-1).eq(labels).float().view(-1, 1)
+    gate_anchor_correct = (aux["gate"].pow(2) * anchor_correct).mean()
     loss = (
         ce
         + cfg.kl_weight * kl
         + cfg.delta_l2_weight * delta_l2
         + cfg.gate_l1_weight * gate_l1
-        + cfg.gate_clip_correct_weight * gate_clip_correct
+        + cfg.gate_clip_correct_weight * gate_anchor_correct
     )
     stats = {
         "ce": ce.item(),
         "kl": kl.item(),
         "delta_l2": delta_l2.item(),
         "gate_l1": gate_l1.item(),
-        "gate_clip_correct": gate_clip_correct.item(),
+        "gate_anchor_correct": gate_anchor_correct.item(),
     }
     return loss, stats
 
 
-def expert_residual_loss(final_logits, clip_logits, labels, domains, aux, cfg, features=None):
-    loss, stats = residual_loss(final_logits, clip_logits, labels, aux, cfg)
+def expert_residual_loss(final_logits, anchor_logits, labels, domains, aux, cfg, features=None):
+    loss, stats = residual_loss(final_logits, anchor_logits, labels, aux, cfg)
     if "route_logits" in aux and cfg.domain_loss_weight > 0:
         domain_loss = F.cross_entropy(aux["route_logits"], domains)
         loss = loss + cfg.domain_loss_weight * domain_loss
@@ -104,7 +104,7 @@ def train_epoch(model, loader, optimizer, cfg, device):
         features, labels, domains, clip_logits, source_prompt_logits = move_batch(batch, device)
         final_logits, aux = model(features, domains, clip_logits, source_prompt_logits)
         loss, _ = expert_residual_loss(
-            final_logits, clip_logits, labels, domains, aux, cfg, features=features
+            final_logits, source_prompt_logits, labels, domains, aux, cfg, features=features
         )
         optimizer.zero_grad(set_to_none=True)
         loss.backward()

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 
 import torch
@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from residual_clip.config import ExperimentConfig
 from residual_clip.data import build_feature_loader
+from residual_clip.datasets import get_dataset_spec
 from residual_clip.io import load_classifier_weights, load_feature_cache, run_dir as build_run_dir
 from residual_clip.model import ExpertResidualPromptDG, ResidualPromptDG, TextFeatureResidualPromptDG
 from residual_clip.prompts import PACS_DOMAINS
@@ -37,33 +38,39 @@ MODEL_REGISTRY = {
 }
 
 
+def default_lr_for_model_type(model_type: str) -> float:
+    return ExperimentConfig.lr
+
+
 def build_model(cfg: ExperimentConfig, metadata: dict, payload: dict, device: torch.device):
     feature_dim = payload["features"].shape[1]
     num_classes = len(metadata["class_names"])
     source_domains = metadata["source_domains"]
-    source_domain_ids = [PACS_DOMAINS.index(d) for d in source_domains]
+    domains = metadata.get("domains", PACS_DOMAINS)
+    source_domain_ids = [domains.index(d) for d in source_domains]
+    expert_gate_max = cfg.gate_max if cfg.model_type == "residual" else max(cfg.gate_max, 0.5)
 
     if cfg.model_type == "residual":
         model = ResidualPromptDG(
             feature_dim=feature_dim,
             num_classes=num_classes,
-            num_domains=len(PACS_DOMAINS),
+            num_domains=len(domains),
             hidden_dim=cfg.hidden_dim,
             dropout=cfg.dropout,
             num_layers=cfg.num_layers,
             gate_bias_init=cfg.gate_bias_init,
-            gate_max=cfg.gate_max,
+            gate_max=expert_gate_max,
         )
     elif cfg.model_type == "expert":
         model = ExpertResidualPromptDG(
             feature_dim=feature_dim,
             num_classes=num_classes,
-            num_domains=len(PACS_DOMAINS),
+            num_domains=len(domains),
             source_domain_ids=source_domain_ids,
             hidden_dim=cfg.hidden_dim,
             dropout=cfg.dropout,
             gate_bias_init=cfg.gate_bias_init,
-            gate_max=cfg.gate_max,
+            gate_max=expert_gate_max,
             num_layers=cfg.num_layers,
         )
     elif cfg.model_type == "text":
@@ -75,7 +82,7 @@ def build_model(cfg: ExperimentConfig, metadata: dict, payload: dict, device: to
             hidden_dim=cfg.hidden_dim,
             dropout=cfg.dropout,
             gate_bias_init=cfg.gate_bias_init,
-            gate_max=cfg.gate_max,
+            gate_max=expert_gate_max,
             num_layers=cfg.num_layers,
         )
     else:
@@ -87,7 +94,8 @@ def build_model(cfg: ExperimentConfig, metadata: dict, payload: dict, device: to
 def main():
     parser = argparse.ArgumentParser(description="Unified residual DG training")
     # Dataset
-    parser.add_argument("--target_domain", default=ExperimentConfig.target_domain, choices=PACS_DOMAINS)
+    parser.add_argument("--dataset", default=ExperimentConfig.dataset)
+    parser.add_argument("--target_domain", default=ExperimentConfig.target_domain)
     parser.add_argument("--cache_root", default=ExperimentConfig.cache_root)
     parser.add_argument("--output_root", default=ExperimentConfig.output_root)
     parser.add_argument("--clip_type", default=ExperimentConfig.clip_type)
@@ -95,10 +103,12 @@ def main():
     # Training
     parser.add_argument("--train_batch_size", type=int, default=ExperimentConfig.train_batch_size)
     parser.add_argument("--epochs", type=int, default=ExperimentConfig.epochs)
-    parser.add_argument("--lr", type=float, default=ExperimentConfig.lr)
+    parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--weight_decay", type=float, default=ExperimentConfig.weight_decay)
     parser.add_argument("--lr_scheduler", default=ExperimentConfig.lr_scheduler, choices=["none", "cosine", "step"])
     parser.add_argument("--warmup_epochs", type=int, default=ExperimentConfig.warmup_epochs)
+    parser.add_argument("--early_stop_patience", type=int, default=0)
+    parser.add_argument("--early_stop_min_delta", type=float, default=0.0)
 
     # Model
     parser.add_argument("--model_type", default=ExperimentConfig.model_type, choices=list(MODEL_REGISTRY))
@@ -122,16 +132,22 @@ def main():
     parser.add_argument("--device", default=ExperimentConfig.device)
     parser.add_argument("--tag", default="")
     args = parser.parse_args()
+    args.dataset = get_dataset_spec(args.dataset).name
+    if args.lr is None:
+        args.lr = default_lr_for_model_type(args.model_type)
 
-    cfg = ExperimentConfig(**{**asdict(ExperimentConfig()), **vars(args)})
+    cfg_keys = {field.name for field in fields(ExperimentConfig)}
+    cfg_values = {key: value for key, value in vars(args).items() if key in cfg_keys}
+    cfg = ExperimentConfig(**{**asdict(ExperimentConfig()), **cfg_values})
     set_seed(cfg.seed)
     device = torch.device(cfg.device)
 
     # Load cached features
     _, metadata, payloads = load_feature_cache(cfg.cache_root, cfg.dataset, cfg.target_domain, cfg.clip_type)
-    train_loader = build_feature_loader(payloads["source_train"], cfg.train_batch_size, shuffle=True)
-    source_loader = build_feature_loader(payloads["source_eval"], cfg.train_batch_size, shuffle=False)
-    target_loader = build_feature_loader(payloads["target_eval"], cfg.train_batch_size, shuffle=False)
+    pin_memory = device.type == "cuda"
+    train_loader = build_feature_loader(payloads["source_train"], cfg.train_batch_size, shuffle=True, pin_memory=pin_memory)
+    source_loader = build_feature_loader(payloads["source_eval"], cfg.train_batch_size, shuffle=False, pin_memory=pin_memory)
+    target_loader = build_feature_loader(payloads["target_eval"], cfg.train_batch_size, shuffle=False, pin_memory=pin_memory)
 
     # Build model
     model = build_model(cfg, metadata, payloads["source_train"], device)
@@ -157,12 +173,13 @@ def main():
     # Setup logging
     run_dir = ensure_dir(build_run_dir(cfg.output_root, cfg.dataset, cfg.target_domain, cfg.clip_type, tag=cfg.tag))
     logger = setup_logger(run_dir / "train.log")
-    save_json(run_dir / "config.json", {**asdict(cfg), "metadata": metadata})
+    save_json(run_dir / "config.json", {**asdict(cfg), "residual_anchor": "source_prompt", "metadata": metadata})
     logger.info(f"Model: {cfg.model_type}, target: {cfg.target_domain}, device: {device}")
     logger.info(f"Params: {sum(p.numel() for p in model.parameters()):,}")
 
     # Training loop
     best = {"epoch": -1, "target_residual": 0.0}
+    stale_epochs = 0
     for epoch in range(1, cfg.epochs + 1):
         train_stats = train_epoch(model, train_loader, optimizer, cfg, device)
         source_stats = evaluate(model, source_loader, device)
@@ -174,9 +191,12 @@ def main():
         else:
             current_lr = cfg.lr
 
-        if target_stats["residual"] > best["target_residual"]:
+        if target_stats["residual"] > best["target_residual"] + args.early_stop_min_delta:
             best = {"epoch": epoch, "target_residual": target_stats["residual"]}
+            stale_epochs = 0
             torch.save(model.state_dict(), run_dir / "best.pt")
+        else:
+            stale_epochs += 1
         torch.save(model.state_dict(), run_dir / "latest.pt")
 
         logger.info(
@@ -197,6 +217,9 @@ def main():
             best["target_residual"],
             best["epoch"],
         )
+        if args.early_stop_patience > 0 and stale_epochs >= args.early_stop_patience:
+            logger.info("early stop at epoch=%03d", epoch)
+            break
 
     summary = {
         "best": best,

@@ -21,6 +21,7 @@ from residual_clip.attention import (
 from residual_clip.branches import BranchLogitDataset, build_free_expert, build_text_expert, collect_branch_logits
 from residual_clip.config import ExperimentConfig
 from residual_clip.data import build_feature_loader
+from residual_clip.datasets import get_dataset_spec
 from residual_clip.io import load_classifier_weights, load_feature_cache, run_dir as build_run_dir
 from residual_clip.utils import accuracy_from_logits, ensure_dir, save_json, set_seed, setup_logger
 
@@ -30,6 +31,31 @@ def branch_accuracy(branches, labels):
         accuracy_from_logits(branches[:, idx, :], labels)
         for idx in range(branches.size(1))
     ]
+
+
+def load_compatible_state_dict(model: torch.nn.Module, checkpoint_path: str, device: torch.device) -> None:
+    """Load a checkpoint while tolerating older saved models.
+
+    Some older expert/text checkpoints were written before gate_scale_raw was
+    added. Those checkpoints should still be usable; the freshly constructed
+    module already has a sensible initialization for the missing parameter.
+    """
+    state_dict = torch.load(checkpoint_path, map_location=device)
+    model_state = model.state_dict()
+    compatible_state = {}
+    skipped = []
+    for key, value in state_dict.items():
+        if key in model_state and model_state[key].shape == value.shape:
+            compatible_state[key] = value
+        else:
+            skipped.append(key)
+    missing, unexpected = model.load_state_dict(compatible_state, strict=False)
+    if skipped:
+        print(f"[compat] {checkpoint_path}: skipped incompatible keys={skipped}", flush=True)
+    if missing:
+        print(f"[compat] {checkpoint_path}: missing keys={missing}", flush=True)
+    if unexpected:
+        print(f"[compat] {checkpoint_path}: unexpected keys={unexpected}", flush=True)
 
 
 def train_epoch(
@@ -46,7 +72,8 @@ def train_epoch(
     model.train()
     totals = {"loss": 0.0, "acc": 0.0, "clip_w": 0.0, "entropy": 0.0, "route": 0.0, "dis_ent": 0.0}
     total = 0
-    for features, labels, branches in loader:
+    for batch in loader:
+        features, labels, branches = batch[:3]
         features = features.to(device)
         labels = labels.to(device)
         branches = branches.to(device)
@@ -81,7 +108,8 @@ def evaluate(model, loader, device):
     model.eval()
     totals = {"acc": 0.0, "clip_w": 0.0}
     total = 0
-    for features, labels, branches in loader:
+    for batch in loader:
+        features, labels, branches = batch[:3]
         features = features.to(device)
         labels = labels.to(device)
         branches = branches.to(device)
@@ -94,30 +122,41 @@ def evaluate(model, loader, device):
 
 
 def make_branch_payloads(args, device):
-    _, metadata, payloads = load_feature_cache(args.cache_root, ExperimentConfig.dataset, args.target_domain, args.clip_type)
-    weights = load_classifier_weights(args.cache_root, ExperimentConfig.dataset, args.target_domain, args.clip_type)
+    _, metadata, payloads = load_feature_cache(args.cache_root, args.dataset, args.target_domain, args.clip_type)
+    weights = load_classifier_weights(args.cache_root, args.dataset, args.target_domain, args.clip_type)
     raw_loaders = {
         split: build_feature_loader(payload, args.train_batch_size, shuffle=False)
         for split, payload in payloads.items()
     }
     free_expert = build_free_expert(metadata, payloads["source_train"], args.hidden_dim, device)
     text_expert = build_text_expert(metadata, payloads["source_train"], weights, args.hidden_dim, device)
-    free_expert.load_state_dict(torch.load(args.free_checkpoint, map_location=device))
-    text_expert.load_state_dict(torch.load(args.text_checkpoint, map_location=device))
+    load_compatible_state_dict(free_expert, args.free_checkpoint, device)
+    load_compatible_state_dict(text_expert, args.text_checkpoint, device)
     return metadata, {
-        split: collect_branch_logits(free_expert, text_expert, loader, device)
+        split: collect_branch_logits(
+            free_expert,
+            text_expert,
+            loader,
+            device,
+            corrected_alpha=args.corrected_alpha,
+            corrected_beta=args.corrected_beta,
+            corrected_gate=args.corrected_gate,
+            include_corrected=not args.no_corrected_branch,
+        )
         for split, loader in raw_loaders.items()
     }
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", default=ExperimentConfig.dataset)
     parser.add_argument("--target_domain", default=ExperimentConfig.target_domain)
     parser.add_argument("--cache_root", default=ExperimentConfig.cache_root)
     parser.add_argument("--output_root", default=ExperimentConfig.output_root)
     parser.add_argument("--clip_type", default=ExperimentConfig.clip_type)
     parser.add_argument("--free_checkpoint", default="")
     parser.add_argument("--text_checkpoint", default="")
+    parser.add_argument("--tag", default="attention_fusion")
     parser.add_argument("--train_batch_size", type=int, default=ExperimentConfig.train_batch_size)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -129,17 +168,24 @@ def main():
     parser.add_argument("--routing_temperature", type=float, default=0.25)
     parser.add_argument("--disagreement_entropy_weight", type=float, default=0.05)
     parser.add_argument("--clip_prior_bias", type=float, default=1.0)
+    parser.add_argument("--score_temperature", type=float, default=0.05)
+    parser.add_argument("--router_type", default="attention")
+    parser.add_argument("--corrected_alpha", type=float, default=0.5)
+    parser.add_argument("--corrected_beta", type=float, default=0.5)
+    parser.add_argument("--corrected_gate", type=float, default=1.0)
+    parser.add_argument("--no_corrected_branch", action="store_true")
     parser.add_argument("--early_stop_patience", type=int, default=3)
     parser.add_argument("--early_stop_min_delta", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=ExperimentConfig.seed)
     parser.add_argument("--device", default=ExperimentConfig.device)
     args = parser.parse_args()
+    args.dataset = get_dataset_spec(args.dataset).name
     set_seed(args.seed)
     device = torch.device(args.device)
     if not args.free_checkpoint:
-        args.free_checkpoint = str(build_run_dir(args.output_root, "PACS", args.target_domain, args.clip_type, tag="expert_residual") / "best.pt")
+        args.free_checkpoint = str(build_run_dir(args.output_root, args.dataset, args.target_domain, args.clip_type, tag="expert_residual") / "best.pt")
     if not args.text_checkpoint:
-        args.text_checkpoint = str(build_run_dir(args.output_root, "PACS", args.target_domain, args.clip_type, tag="text_residual") / "best.pt")
+        args.text_checkpoint = str(build_run_dir(args.output_root, args.dataset, args.target_domain, args.clip_type, tag="text_residual") / "best.pt")
 
     metadata, branch_payloads = make_branch_payloads(args, device)
     train_loader = DataLoader(BranchLogitDataset(branch_payloads["source_train"]), batch_size=args.train_batch_size, shuffle=True)
@@ -157,11 +203,17 @@ def main():
         clip_prior_bias=args.clip_prior_bias,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    run_dir = ensure_dir(build_run_dir(args.output_root, "PACS", args.target_domain, args.clip_type, tag="attention_fusion"))
+    run_dir = ensure_dir(build_run_dir(args.output_root, args.dataset, args.target_domain, args.clip_type, tag=args.tag))
     logger = setup_logger(run_dir / "train.log")
-    save_json(run_dir / "config.json", vars(args) | {"metadata": metadata})
+    branch_names = ["vanilla_clip", "source_prompt", "free_expert", "text_expert"]
+    if not args.no_corrected_branch:
+        branch_names.append("corrected_residual")
+    save_json(run_dir / "config.json", vars(args) | {"metadata": metadata, "branch_names": branch_names})
+    for split, payload in branch_payloads.items():
+        output_name = "target_branches.pt" if split == "target_eval" else f"{split}_branches.pt"
+        torch.save(payload, run_dir / output_name)
 
-    logger.info("branch order: vanilla_clip, source_prompt_clip, free_expert, text_feature_expert")
+    logger.info("branch order: %s", branch_names)
     logger.info("target branch accs: %s", branch_accuracy(branch_payloads["target_eval"]["branches"], branch_payloads["target_eval"]["labels"]))
     best = {"epoch": -1, "target_acc": 0.0}
     stale_epochs = 0
@@ -183,7 +235,6 @@ def main():
             best = {"epoch": epoch, "target_acc": target_stats["acc"]}
             stale_epochs = 0
             torch.save(model.state_dict(), run_dir / "best.pt")
-            torch.save(branch_payloads["target_eval"], run_dir / "target_branches.pt")
         else:
             stale_epochs += 1
         torch.save(model.state_dict(), run_dir / "latest.pt")

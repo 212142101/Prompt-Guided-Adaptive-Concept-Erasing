@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -33,6 +35,12 @@ def _build_mlp(
     return nn.Sequential(*layers)
 
 
+def _inverse_softplus(value: float) -> float:
+    """Map a positive initialization value to an unconstrained parameter."""
+    value = max(float(value), 1e-6)
+    return math.log(math.expm1(value))
+
+
 class ResidualPromptDG(nn.Module):
     """CLIP-preserving residual classifier (v2 — enhanced).
 
@@ -40,6 +48,7 @@ class ResidualPromptDG(nn.Module):
     - Deeper residual MLPs (configurable num_layers)
     - Gate receives domain embedding + CLIP uncertainty features
     - Gate bias initialized low so CLIP is the default path
+    - Gate scale is learnable, so the residual budget can adapt per dataset
     """
 
     def __init__(
@@ -55,7 +64,7 @@ class ResidualPromptDG(nn.Module):
     ):
         super().__init__()
         self.num_classes = num_classes
-        self.gate_max = gate_max
+        self.gate_scale_raw = nn.Parameter(torch.tensor(_inverse_softplus(gate_max), dtype=torch.float32))
         self.domain_embed = nn.Embedding(num_domains, feature_dim)
 
         # Deeper residual MLPs
@@ -82,6 +91,9 @@ class ResidualPromptDG(nn.Module):
         if isinstance(final_linear, nn.Linear):
             nn.init.constant_(final_linear.bias, gate_bias_init)
 
+    def gate_scale(self) -> torch.Tensor:
+        return F.softplus(self.gate_scale_raw) + 1e-6
+
     def forward(
         self,
         features: torch.Tensor,
@@ -100,13 +112,14 @@ class ResidualPromptDG(nn.Module):
             [features, clip_logits, source_prompt_logits, domain_features, uncertainty],
             dim=-1,
         )
-        gate = self.gate(gate_features) * self.gate_max
-        final_logits = clip_logits + gate * delta
+        gate = self.gate(gate_features) * self.gate_scale()
+        final_logits = source_prompt_logits + gate * delta
         return final_logits, {
             "delta": delta,
             "class_delta": class_delta,
             "domain_delta": domain_delta,
             "gate": gate,
+            "gate_scale": self.gate_scale().detach(),
         }
 
 
@@ -117,6 +130,7 @@ class ExpertResidualPromptDG(nn.Module):
     Improvements over v1:
     - Uses shared _clip_uncertainty_features and _build_mlp utilities
     - Gate receives domain one-hot + CLIP uncertainty for better gating
+    - Gate scale is learnable, so routing capacity is not frozen to one dataset
     - Deeper router/gate MLPs (configurable num_layers)
     """
 
@@ -135,7 +149,7 @@ class ExpertResidualPromptDG(nn.Module):
         super().__init__()
         self.num_classes = num_classes
         self.num_domains = num_domains
-        self.gate_max = gate_max
+        self.gate_scale_raw = nn.Parameter(torch.tensor(_inverse_softplus(gate_max), dtype=torch.float32))
         self.register_buffer("source_domain_ids", torch.tensor(source_domain_ids, dtype=torch.long))
         self.class_residual = nn.Parameter(torch.zeros(num_classes, feature_dim))
         self.domain_residual = nn.Parameter(torch.zeros(num_domains, num_classes, feature_dim))
@@ -157,6 +171,9 @@ class ExpertResidualPromptDG(nn.Module):
         final_linear = self.gate[-2]
         if isinstance(final_linear, nn.Linear):
             nn.init.constant_(final_linear.bias, gate_bias_init)
+
+    def gate_scale(self) -> torch.Tensor:
+        return F.softplus(self.gate_scale_raw) + 1e-6
 
     def _masked_router_logits(self, features: torch.Tensor) -> torch.Tensor:
         route_logits = self.router(features)
@@ -185,8 +202,8 @@ class ExpertResidualPromptDG(nn.Module):
             [features, clip_logits, source_prompt_logits, domain_features, uncertainty],
             dim=-1,
         )
-        gate = self.gate(gate_features) * self.gate_max
-        final_logits = clip_logits + gate * delta
+        gate = self.gate(gate_features) * self.gate_scale()
+        final_logits = source_prompt_logits + gate * delta
         return final_logits, {
             "delta": delta,
             "class_delta": class_delta,
@@ -195,6 +212,7 @@ class ExpertResidualPromptDG(nn.Module):
             "route_logits": route_logits,
             "route_weights": route_weights,
             "gate": gate,
+            "gate_scale": self.gate_scale().detach(),
         }
 
 
@@ -205,6 +223,7 @@ class TextFeatureResidualPromptDG(nn.Module):
     Improvements over v1:
     - Uses shared _clip_uncertainty_features and _build_mlp utilities
     - Gate receives domain one-hot + CLIP uncertainty for better gating
+    - Gate scale is learnable, so prompt correction stays adaptable across datasets
     - Deeper router/gate MLPs (configurable num_layers)
     """
 
@@ -224,7 +243,7 @@ class TextFeatureResidualPromptDG(nn.Module):
         self.num_classes = num_classes
         self.num_domains = num_domains
         self.feature_dim = feature_dim
-        self.gate_max = gate_max
+        self.gate_scale_raw = nn.Parameter(torch.tensor(_inverse_softplus(gate_max), dtype=torch.float32))
         self.register_buffer("vanilla_text_features", F.normalize(vanilla_text_features.float(), dim=-1))
         self.register_buffer("domain_text_features", F.normalize(domain_text_features.float(), dim=-1))
         self.register_buffer("source_domain_ids", torch.tensor(source_domain_ids, dtype=torch.long))
@@ -248,6 +267,9 @@ class TextFeatureResidualPromptDG(nn.Module):
         final_linear = self.gate[-2]
         if isinstance(final_linear, nn.Linear):
             nn.init.constant_(final_linear.bias, gate_bias_init)
+
+    def gate_scale(self) -> torch.Tensor:
+        return F.softplus(self.gate_scale_raw) + 1e-6
 
     def _masked_router_logits(self, features: torch.Tensor) -> torch.Tensor:
         route_logits = self.router(features)
@@ -285,8 +307,8 @@ class TextFeatureResidualPromptDG(nn.Module):
             [features, clip_logits, source_prompt_logits, domain_features, uncertainty],
             dim=-1,
         )
-        gate = self.gate(gate_features) * self.gate_max
-        final_logits = clip_logits + gate * delta
+        gate = self.gate(gate_features) * self.gate_scale()
+        final_logits = source_prompt_logits + gate * delta
         prompt_l2 = self.class_prompt_offset.pow(2).mean() + self.domain_prompt_offset.pow(2).mean()
         return final_logits, {
             "delta": delta,
@@ -297,6 +319,6 @@ class TextFeatureResidualPromptDG(nn.Module):
             "route_weights": route_weights,
             "gate": gate,
             "prompt_l2": prompt_l2,
+            "gate_scale": self.gate_scale().detach(),
         }
-
 

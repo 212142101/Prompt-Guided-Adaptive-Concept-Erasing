@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from residual_clip.clip_tools import build_domain_classifier_weights, build_vanilla_and_source_weights
 from residual_clip.config import ExperimentConfig
 from residual_clip.data import build_image_loaders
+from residual_clip.datasets import get_dataset_spec
 from residual_clip.io import cache_dir as build_cache_dir
-from residual_clip.prompts import PACS_DOMAINS
 from residual_clip.utils import ensure_dir, save_json, set_seed
 
 
@@ -46,19 +46,30 @@ def cache_split(model, loader, vanilla_weights, source_prompt_weights, device):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target_domain", default=ExperimentConfig.target_domain, choices=PACS_DOMAINS + ["all"])
+    parser.add_argument("--dataset", default=ExperimentConfig.dataset)
+    parser.add_argument("--target_domain", default=ExperimentConfig.target_domain)
     parser.add_argument("--data_root", default=ExperimentConfig.data_root)
     parser.add_argument("--split_root", default=ExperimentConfig.split_root)
     parser.add_argument("--cache_root", default=ExperimentConfig.cache_root)
     parser.add_argument("--clip_type", default=ExperimentConfig.clip_type)
     parser.add_argument("--batch_size", type=int, default=ExperimentConfig.batch_size)
     parser.add_argument("--num_workers", type=int, default=ExperimentConfig.num_workers)
+    parser.add_argument(
+        "--prompt_bank",
+        default="auto",
+        help="Prompt bank for source_prompt logits. Use auto to read prompt_selection.json.",
+    )
     parser.add_argument("--seed", type=int, default=ExperimentConfig.seed)
     parser.add_argument("--device", default=ExperimentConfig.device)
     args = parser.parse_args()
     set_seed(args.seed)
+    spec = get_dataset_spec(args.dataset)
+    if args.data_root == ExperimentConfig.data_root:
+        args.data_root = spec.data_root
+    if args.split_root == ExperimentConfig.split_root:
+        args.split_root = spec.split_root
 
-    targets = PACS_DOMAINS if args.target_domain == "all" else [args.target_domain]
+    targets = spec.domains if args.target_domain == "all" else [args.target_domain]
     device = torch.device(args.device)
     model, preprocess = clip.load(args.clip_type, device=device, jit=False)
     model.eval()
@@ -71,21 +82,37 @@ def main():
             preprocess,
             args.batch_size,
             args.num_workers,
+            spec.domains,
+            spec.class_names,
         )
         class_names = datasets["source_train"].class_names
+        run_dir = ensure_dir(build_cache_dir(args.cache_root, spec.name, target_domain, args.clip_type))
+        prompt_selection = None
+        selection_path = run_dir / "prompt_selection.json"
+        if args.prompt_bank == "auto" and selection_path.exists():
+            import json
+
+            with selection_path.open("r", encoding="utf-8") as handle:
+                prompt_selection = json.load(handle)
         vanilla_weights, source_prompt_weights = build_vanilla_and_source_weights(
             model,
             class_names,
             target_domain,
             device,
+            spec,
+            args.prompt_bank,
+            prompt_selection,
         )
-        domain_weights = build_domain_classifier_weights(model, class_names, device)
-        run_dir = ensure_dir(build_cache_dir(args.cache_root, "PACS", target_domain, args.clip_type))
+        domain_weights = build_domain_classifier_weights(model, class_names, device, spec)
         metadata = {
+            "dataset": spec.name,
             "target_domain": target_domain,
             "source_domains": source_domains,
+            "domains": spec.domains,
             "class_names": class_names,
             "clip_type": args.clip_type,
+            "prompt_bank": args.prompt_bank if args.prompt_bank != "auto" or prompt_selection is None else prompt_selection["selected"],
+            "prompt_selection": prompt_selection,
         }
         save_json(run_dir / "metadata.json", metadata)
         torch.save(

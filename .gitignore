@@ -13,9 +13,15 @@ build/
 
 # Feature cache (large .pt files)
 feature_cache/
+feature_cache*/
 
 # Runs / experiment outputs (large .pt files, logs)
 runs/
+runs*/
+*.pt
+*.pth
+*.log
+*.pid
 
 # IDE
 .vscode/

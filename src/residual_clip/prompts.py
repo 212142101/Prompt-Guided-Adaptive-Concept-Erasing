@@ -58,6 +58,21 @@ DOMAIN_DESCRIPTORS = {
 
 VANILLA_TEMPLATE = "a photo of a {}."
 
+DEFAULT_VANILLA_TEMPLATES = [
+    "a photo of a {}.",
+    "a clear photo of a {}.",
+    "a natural image of a {}.",
+    "a real-world photo of a {}.",
+    "a cropped photo of a {}.",
+]
+
+DEFAULT_GENERAL_TEMPLATES = [
+    "a photo of a {}.",
+    "a clear photo of a {}.",
+    "a natural image of a {}.",
+    "a real-world photo of a {}.",
+]
+
 
 def class_tokens(class_names: list[str]) -> list[str]:
     return [name.replace("_", " ") for name in class_names]

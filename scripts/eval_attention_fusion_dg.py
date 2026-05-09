@@ -57,7 +57,8 @@ def main():
     model.eval()
     preds = []
     weights = []
-    for features, _, branches in loader:
+    for batch in loader:
+        features, _, branches = batch[:3]
         logits, w = model(features.to(device), branches.to(device))
         preds.append(logits.cpu().argmax(dim=-1))
         weights.append(w.cpu())
